@@ -1,0 +1,8 @@
+bin/
+obj/
+lib/
+decompiled/
+better-mounts-decompiled/
+*.user
+*.suo
+.vs/
