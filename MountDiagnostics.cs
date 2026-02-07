@@ -35,6 +35,8 @@ namespace SmoothHorseAnimations
             public double SumPosSquared;
             public double SumRotSquared;
             public int SampleCount;
+            public float LastPosDelta;
+            public float LastRotDelta;
         }
 
         private BoneSnapshot[] _trackedBones;
@@ -233,6 +235,9 @@ namespace SmoothHorseAnimations
                 if (posDelta > snap.MaxPosDelta) snap.MaxPosDelta = posDelta;
                 if (rotDelta > snap.MaxRotDelta) snap.MaxRotDelta = rotDelta;
 
+                snap.LastPosDelta = posDelta;
+                snap.LastRotDelta = rotDelta;
+
                 snap.PreviousLocalPosition = snap.Bone.localPosition;
                 snap.PreviousLocalRotation = snap.Bone.localRotation;
             }
@@ -251,12 +256,9 @@ namespace SmoothHorseAnimations
                 ref var snap = ref _trackedBones[i];
                 if (snap.Bone == null) continue;
 
-                float posDelta = (snap.Bone.localPosition - snap.PreviousLocalPosition).magnitude;
-                float rotDelta = Quaternion.Angle(snap.Bone.localRotation, snap.PreviousLocalRotation);
-
                 Log.LogInfo(
                     $"Frame {_frameCount} | dt={Time.deltaTime:F4} | " +
-                    $"{snap.Name}: dPos={posDelta:F6} dRot={rotDelta:F3}\u00b0");
+                    $"{snap.Name}: dPos={snap.LastPosDelta:F6} dRot={snap.LastRotDelta:F3}\u00b0");
             }
         }
 
