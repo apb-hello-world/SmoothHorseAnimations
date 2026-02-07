@@ -23,7 +23,6 @@ namespace SmoothHorseAnimations
         {
             try
             {
-                // __instance IS the VMount MonoBehaviour on the mount root
                 var mountRoot = (__instance as MonoBehaviour)?.gameObject;
                 if (mountRoot == null) return;
 
@@ -38,6 +37,20 @@ namespace SmoothHorseAnimations
                 BepInEx.Logging.Logger.CreateLogSource("SmoothHorse")
                     .LogError($"VMount.OnInitialize postfix failed: {ex}");
             }
+        }
+    }
+
+    /// <summary>
+    /// Harmony prefix on RigManager.CollectBoneMatrices().
+    /// This runs in PreLateUpdate, right BEFORE the KandraRenderer reads bone transforms
+    /// via a Burst job. We apply our interpolation here so the GPU sees smoothed bones.
+    /// </summary>
+    [HarmonyPatch(typeof(Awaken.Kandra.Managers.RigManager), "CollectBoneMatrices")]
+    public static class RigManager_CollectBoneMatrices_Patch
+    {
+        static void Prefix()
+        {
+            MountSmoother.ApplyAllInterpolations();
         }
     }
 }

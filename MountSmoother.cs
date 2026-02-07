@@ -7,6 +7,11 @@ using UnityEngine.SceneManagement;
 
 namespace SmoothHorseAnimations
 {
+    /// <summary>
+    /// Tracks mount bone state for interpolation. The actual interpolation is applied
+    /// in a Harmony prefix on RigManager.CollectBoneMatrices(), which runs right before
+    /// the KandraRenderer reads bone transforms for GPU skinning.
+    /// </summary>
     [DefaultExecutionOrder(1000)]
     public class MountSmoother : MonoBehaviour
     {
@@ -14,6 +19,9 @@ namespace SmoothHorseAnimations
             BepInEx.Logging.Logger.CreateLogSource("SmoothHorse");
 
         private const float TELEPORT_THRESHOLD = 2.0f;
+
+        // --- Static registry so the Harmony patch can find all active smoothers ---
+        private static readonly List<MountSmoother> ActiveSmoothers = new List<MountSmoother>();
 
         private struct BoneState
         {
@@ -25,7 +33,7 @@ namespace SmoothHorseAnimations
         private BoneState[] _bones;
         private Animator _animator;
         private bool _initialized;
-        private bool _wasInterpolated;
+        private int _lastFixedFrame = -1; // tracks when FixedUpdate last ran
 
         public void Initialize(Animator animator, GameObject mountRoot)
         {
@@ -49,7 +57,7 @@ namespace SmoothHorseAnimations
                 }
                 Log.LogInfo($"Found {rigs.Length} KandraRig(s) under '{mountRoot.name}'");
 
-                // Collect unique bones, skip "head" (case-insensitive)
+                // Collect unique bones, skip "head" (case-insensitive) — Better Mounts HorseLookAt conflict
                 var allBones = new HashSet<Transform>();
                 int skippedHead = 0;
                 foreach (var rig in rigs)
@@ -95,6 +103,10 @@ namespace SmoothHorseAnimations
                 _animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
                 SceneManager.sceneLoaded += OnSceneLoaded;
                 _initialized = true;
+
+                // Register in static list for the Harmony patch to find
+                ActiveSmoothers.Add(this);
+
                 Log.LogInfo($"MountSmoother initialized: {_bones.Length} bones, {rigs.Length} KandraRig(s)");
             }
             catch (Exception ex)
@@ -104,48 +116,52 @@ namespace SmoothHorseAnimations
             }
         }
 
+        /// <summary>
+        /// FixedUpdate runs at physics rate (~30Hz). After this returns, Unity evaluates
+        /// the AnimatePhysics Animator, writing new bone transforms.
+        /// We use this to track when new physics data arrives.
+        /// </summary>
         private void FixedUpdate()
         {
             if (!_initialized || _animator == null) { enabled = false; return; }
+            _lastFixedFrame = Time.frameCount;
+        }
 
-            // Restore real bone positions if LateUpdate interpolated them
-            if (_wasInterpolated)
+        /// <summary>
+        /// Called by the Harmony prefix on RigManager.CollectBoneMatrices().
+        /// This runs in PreLateUpdate, RIGHT BEFORE the renderer reads bone transforms.
+        /// 
+        /// Flow:
+        /// 1. If FixedUpdate ran this frame, the Animator has written new bone positions.
+        ///    Shift prev=curr, capture new curr from transforms.
+        /// 2. Compute alpha and interpolate bones between prev and curr.
+        /// 3. The renderer's ReadTransforms job then reads our interpolated transforms.
+        /// </summary>
+        public void ApplyInterpolation()
+        {
+            if (!_initialized || _bones == null) return;
+
+            // Check if FixedUpdate ran this frame (Animator wrote new bone state)
+            if (_lastFixedFrame == Time.frameCount)
             {
                 for (int i = 0; i < _bones.Length; i++)
                 {
                     if (_bones[i].Bone == null) continue;
-                    _bones[i].Bone.localPosition = _bones[i].CurrPos;
-                    _bones[i].Bone.localRotation = _bones[i].CurrRot;
+
+                    // Shift: prev = curr (the old physics state)
+                    _bones[i].PrevPos = _bones[i].CurrPos;
+                    _bones[i].PrevRot = _bones[i].CurrRot;
+
+                    // Capture: curr = what the Animator just wrote
+                    _bones[i].CurrPos = _bones[i].Bone.localPosition;
+                    _bones[i].CurrRot = _bones[i].Bone.localRotation;
                 }
-                _wasInterpolated = false;
-            }
-
-            // Shift window: prev = curr
-            for (int i = 0; i < _bones.Length; i++)
-            {
-                _bones[i].PrevPos = _bones[i].CurrPos;
-                _bones[i].PrevRot = _bones[i].CurrRot;
-            }
-            // After FixedUpdate returns, Unity's AnimatePhysics evaluates the Animator
-            // and writes new bone transforms. We capture those in LateUpdate.
-        }
-
-        private void LateUpdate()
-        {
-            if (!_initialized || _animator == null) { enabled = false; return; }
-
-            // Capture bone state written by Animator (post-AnimatePhysics)
-            for (int i = 0; i < _bones.Length; i++)
-            {
-                if (_bones[i].Bone == null) continue;
-                _bones[i].CurrPos = _bones[i].Bone.localPosition;
-                _bones[i].CurrRot = _bones[i].Bone.localRotation;
             }
 
             // Compute interpolation alpha
             float alpha = Mathf.Clamp01((Time.time - Time.fixedTime) / Time.fixedDeltaTime);
 
-            // Interpolate between prev and curr
+            // Apply interpolation — write interpolated values to the actual transforms
             for (int i = 0; i < _bones.Length; i++)
             {
                 if (_bones[i].Bone == null) continue;
@@ -155,14 +171,29 @@ namespace SmoothHorseAnimations
                 {
                     _bones[i].PrevPos = _bones[i].CurrPos;
                     _bones[i].PrevRot = _bones[i].CurrRot;
-                    continue;
+                    continue; // bone stays at CurrPos (already there from Animator)
                 }
 
                 _bones[i].Bone.localPosition = Vector3.Lerp(_bones[i].PrevPos, _bones[i].CurrPos, alpha);
                 _bones[i].Bone.localRotation = Quaternion.Slerp(_bones[i].PrevRot, _bones[i].CurrRot, alpha);
             }
+        }
 
-            _wasInterpolated = true;
+        /// <summary>
+        /// Called by the Harmony patch to iterate all active smoothers.
+        /// </summary>
+        public static void ApplyAllInterpolations()
+        {
+            for (int i = ActiveSmoothers.Count - 1; i >= 0; i--)
+            {
+                var smoother = ActiveSmoothers[i];
+                if (smoother == null || !smoother.enabled)
+                {
+                    ActiveSmoothers.RemoveAt(i);
+                    continue;
+                }
+                smoother.ApplyInterpolation();
+            }
         }
 
         private void OnEnable()
@@ -175,8 +206,15 @@ namespace SmoothHorseAnimations
                     _bones[i].PrevPos = _bones[i].CurrPos = _bones[i].Bone.localPosition;
                     _bones[i].PrevRot = _bones[i].CurrRot = _bones[i].Bone.localRotation;
                 }
-                _wasInterpolated = false;
+
+                if (!ActiveSmoothers.Contains(this))
+                    ActiveSmoothers.Add(this);
             }
+        }
+
+        private void OnDisable()
+        {
+            ActiveSmoothers.Remove(this);
         }
 
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
@@ -188,6 +226,7 @@ namespace SmoothHorseAnimations
         {
             try
             {
+                ActiveSmoothers.Remove(this);
                 SceneManager.sceneLoaded -= OnSceneLoaded;
                 Log.LogInfo("MountSmoother destroyed — cleanup complete.");
             }
