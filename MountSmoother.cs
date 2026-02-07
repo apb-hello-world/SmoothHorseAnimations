@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Awaken.Kandra;
+using Awaken.TG.Main.Fights.Mounts;
 using BepInEx.Logging;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -34,6 +35,9 @@ namespace SmoothHorseAnimations
         private Animator _animator;
         private bool _initialized;
         private int _lastFixedFrame = -1; // tracks when FixedUpdate last ran
+
+        private MountComponents _mountComponents;
+        private Transform _mountTransform;
 
         public void Initialize(Animator animator, GameObject mountRoot)
         {
@@ -101,6 +105,13 @@ namespace SmoothHorseAnimations
                 }
 
                 _animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+
+                // Cache mount components for saddle repositioning after bone interpolation
+                _mountComponents = mountRoot.GetComponent<MountComponents>();
+                _mountTransform = mountRoot.transform;
+                if (_mountComponents != null && _mountComponents.MountingParent != null)
+                    Log.LogInfo($"MountingParent found — rider will be repositioned after interpolation.");
+
                 SceneManager.sceneLoaded += OnSceneLoaded;
                 _initialized = true;
 
@@ -176,6 +187,22 @@ namespace SmoothHorseAnimations
 
                 _bones[i].Bone.localPosition = Vector3.Lerp(_bones[i].PrevPos, _bones[i].CurrPos, alpha);
                 _bones[i].Bone.localRotation = Quaternion.Slerp(_bones[i].PrevRot, _bones[i].CurrRot, alpha);
+            }
+
+            // Recompute MountingParent position from interpolated bones so
+            // the rider and camera see smooth positions matching the GPU mesh.
+            // DynamicSaddlePosition is a child of a spine bone, so its world
+            // position automatically reflects our interpolation above.
+            if (_mountComponents != null
+                && _mountComponents.MountingParent != null
+                && _mountComponents.DynamicSaddlePosition != null)
+            {
+                var saddle = _mountComponents.DynamicSaddlePosition;
+                var offset = _mountComponents.InitialSaddleToSpineOffset;
+                _mountComponents.MountingParent.position =
+                    saddle.position
+                    + _mountTransform.up * offset.y
+                    + _mountTransform.forward * offset.z;
             }
         }
 
