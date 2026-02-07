@@ -30,9 +30,6 @@ namespace SmoothHorseAnimations
                 var animator = mountRoot.GetComponentInChildren<Animator>();
                 if (animator == null) return;
 
-                var diag = mountRoot.AddComponent<MountDiagnostics>();
-                diag.Initialize(animator, mountRoot);
-
                 var smoother = mountRoot.AddComponent<MountSmoother>();
                 smoother.Initialize(animator, mountRoot);
             }

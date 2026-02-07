@@ -6,140 +6,105 @@ using UnityEngine.SceneManagement;
 
 namespace SmoothHorseAnimations
 {
-    /// <summary>
-    /// Two-pronged approach to smooth mount animation jitter at high refresh rates:
-    ///   1. Reduces Time.fixedDeltaTime to 1/120s so AnimatePhysics Animator evaluates at 120Hz
-    ///   2. LateUpdate bone interpolation as backup for frames between FixedUpdate ticks
-    ///
-    /// Critical design decisions:
-    ///   - Does NOT change Animator.updateMode (game depends on AnimatePhysics / Fixed mode)
-    ///   - Finds bones from mount ROOT (VMount's GameObject), not Animator's child
-    ///     (SMR is a sibling of Armature under mount root, not a child of Armature)
-    ///   - Skips head bone to avoid conflict with Better Mounts' HorseLookAt
-    ///   - Restores original fixedDeltaTime on destroy/scene change
-    /// </summary>
-    [DefaultExecutionOrder(100)]
+    [DefaultExecutionOrder(1000)]
     public class MountSmoother : MonoBehaviour
     {
         private static readonly ManualLogSource Log =
             BepInEx.Logging.Logger.CreateLogSource("SmoothHorse");
 
-        /// <summary>
-        /// Target FixedUpdate rate. At 120Hz, AnimatePhysics bones update every frame at 120fps.
-        /// Bone interpolation then covers even higher refresh rates (144Hz, 240Hz).
-        /// </summary>
-        private const float TargetFixedRate = 1f / 120f;
-
-        private const float SmoothFactor = 25f;
+        private const float TELEPORT_THRESHOLD = 2.0f;
 
         private struct BoneState
         {
             public Transform Bone;
-            public Vector3 PreviousPosition;
-            public Quaternion PreviousRotation;
+            public Vector3 PrevPos, CurrPos;
+            public Quaternion PrevRot, CurrRot;
         }
 
-        private Animator _animator;
         private BoneState[] _bones;
+        private SkinnedMeshRenderer[] _smrs;
+        private bool[] _originalForceRecalc;
+        private Animator _animator;
         private bool _initialized;
-        private float _originalFixedDeltaTime;
-        private bool _fixedTimeModified;
+        private bool _wasInterpolated;
 
         public void Initialize(Animator animator, GameObject mountRoot)
         {
             try
             {
                 _animator = animator;
-
                 if (_animator == null)
                 {
-                    Log.LogWarning("Animator is null — cannot initialize smoother.");
+                    Log.LogWarning("Animator is null — smoother disabled.");
                     enabled = false;
                     return;
                 }
 
-                // DO NOT change updateMode — game depends on AnimatePhysics (Fixed).
-                // Switching to Normal broke animation completely (normalizedTime stuck at 0).
-                Log.LogInfo($"Animator.updateMode = {_animator.updateMode} (NOT changing)");
-
-                // Strategy 1: Reduce fixedDeltaTime so FixedUpdate (and AnimatePhysics) runs at 120Hz
-                _originalFixedDeltaTime = Time.fixedDeltaTime;
-                if (Time.fixedDeltaTime > TargetFixedRate)
+                // CRITICAL: use includeInactive: true — game pattern from TimeDependent.cs
+                _smrs = mountRoot.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+                if (_smrs == null || _smrs.Length == 0)
                 {
-                    Time.fixedDeltaTime = TargetFixedRate;
-                    _fixedTimeModified = true;
-                    Log.LogInfo($"fixedDeltaTime: {_originalFixedDeltaTime:F4} -> {TargetFixedRate:F4} (120Hz)");
-                }
-                else
-                {
-                    Log.LogInfo($"fixedDeltaTime already <= target: {Time.fixedDeltaTime:F4}");
-                }
-
-                // Find bones from MOUNT ROOT, not animator's child.
-                // Hierarchy: MountRoot / { Armature(Animator), HorseBody_Mesh(SMR), HorseArmor_Mesh(SMR) }
-                // animator.GetComponentsInChildren<SMR>() finds NOTHING because SMR is a sibling.
-                var smrs = mountRoot.GetComponentsInChildren<SkinnedMeshRenderer>();
-                if (smrs == null || smrs.Length == 0)
-                {
-                    Log.LogWarning($"No SkinnedMeshRenderer found under mount root '{mountRoot.name}' — smoother disabled.");
+                    Log.LogWarning($"No SkinnedMeshRenderer found under '{mountRoot.name}' — smoother disabled.");
                     enabled = false;
                     return;
                 }
+                Log.LogInfo($"Found {_smrs.Length} SkinnedMeshRenderer(s) under '{mountRoot.name}'");
 
-                Log.LogInfo($"Found {smrs.Length} SkinnedMeshRenderer(s) under mount root '{mountRoot.name}'");
+                // Save + set forceMatrixRecalculationPerRender on ALL SMRs
+                _originalForceRecalc = new bool[_smrs.Length];
+                for (int i = 0; i < _smrs.Length; i++)
+                {
+                    _originalForceRecalc[i] = _smrs[i].forceMatrixRecalculationPerRender;
+                    _smrs[i].forceMatrixRecalculationPerRender = true;
+                }
 
+                // Collect unique bones, skip "head" (case-insensitive)
                 var allBones = new HashSet<Transform>();
-                foreach (var smr in smrs)
+                int skippedHead = 0;
+                foreach (var smr in _smrs)
                 {
                     if (smr.bones == null) continue;
                     foreach (var bone in smr.bones)
                     {
-                        if (bone != null)
-                            allBones.Add(bone);
+                        if (bone == null) continue;
+                        if (bone.name.IndexOf("head", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            skippedHead++;
+                            continue;
+                        }
+                        allBones.Add(bone);
                     }
-                }
-
-                if (allBones.Count == 0)
-                {
-                    Log.LogWarning("Bone set is empty — smoother disabled.");
-                    enabled = false;
-                    return;
-                }
-
-                // Skip head bone — Better Mounts' HorseLookAt rotates it in FixedUpdate
-                var filteredBones = new List<Transform>();
-                int skippedHead = 0;
-                foreach (var bone in allBones)
-                {
-                    if (bone.name.IndexOf("head", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        skippedHead++;
-                        continue;
-                    }
-                    filteredBones.Add(bone);
                 }
 
                 if (skippedHead > 0)
                     Log.LogInfo($"Skipped {skippedHead} head bone(s) (HorseLookAt conflict avoidance).");
 
-                _bones = new BoneState[filteredBones.Count];
-                for (int i = 0; i < filteredBones.Count; i++)
+                if (allBones.Count == 0)
                 {
-                    var bone = filteredBones[i];
-                    _bones[i] = new BoneState
+                    Log.LogWarning("No bones to track — smoother disabled.");
+                    enabled = false;
+                    return;
+                }
+
+                // Initialize both prev and curr to current state (no first-frame artifact)
+                _bones = new BoneState[allBones.Count];
+                int idx = 0;
+                foreach (var bone in allBones)
+                {
+                    _bones[idx++] = new BoneState
                     {
                         Bone = bone,
-                        PreviousPosition = bone.localPosition,
-                        PreviousRotation = bone.localRotation
+                        PrevPos = bone.localPosition,
+                        CurrPos = bone.localPosition,
+                        PrevRot = bone.localRotation,
+                        CurrRot = bone.localRotation
                     };
                 }
 
                 _animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
-
                 SceneManager.sceneLoaded += OnSceneLoaded;
-
                 _initialized = true;
-                Log.LogInfo($"MountSmoother initialized: {_bones.Length} bones, fixedDeltaTime={Time.fixedDeltaTime:F4}, SmoothFactor={SmoothFactor}");
+                Log.LogInfo($"MountSmoother initialized: {_bones.Length} bones, {_smrs.Length} SMRs");
             }
             catch (Exception ex)
             {
@@ -148,83 +113,104 @@ namespace SmoothHorseAnimations
             }
         }
 
-        /// <summary>
-        /// Strategy 2: Bone-level interpolation between FixedUpdate ticks.
-        /// With fixedDeltaTime at 1/120, most frames at 120fps will have fresh bone data.
-        /// This covers higher refresh rates (144Hz, 240Hz) or frames where FixedUpdate is skipped.
-        /// </summary>
-        private void LateUpdate()
+        private void FixedUpdate()
         {
-            try
+            if (!_initialized || _animator == null) { enabled = false; return; }
+
+            // Restore real bone positions if LateUpdate interpolated them
+            if (_wasInterpolated)
             {
-                if (!_initialized || _animator == null)
-                {
-                    enabled = false;
-                    return;
-                }
-
-                float t = Mathf.Clamp01(SmoothFactor * Time.deltaTime);
-
                 for (int i = 0; i < _bones.Length; i++)
                 {
-                    ref var state = ref _bones[i];
-                    if (state.Bone == null) continue;
-
-                    Vector3 currentPos = state.Bone.localPosition;
-                    Quaternion currentRot = state.Bone.localRotation;
-
-                    Vector3 smoothedPos = Vector3.Lerp(state.PreviousPosition, currentPos, t);
-                    Quaternion smoothedRot = Quaternion.Slerp(state.PreviousRotation, currentRot, t);
-
-                    state.Bone.localPosition = smoothedPos;
-                    state.Bone.localRotation = smoothedRot;
-
-                    state.PreviousPosition = smoothedPos;
-                    state.PreviousRotation = smoothedRot;
+                    if (_bones[i].Bone == null) continue;
+                    _bones[i].Bone.localPosition = _bones[i].CurrPos;
+                    _bones[i].Bone.localRotation = _bones[i].CurrRot;
                 }
+                _wasInterpolated = false;
             }
-            catch (Exception ex)
+
+            // Shift window: prev = curr
+            for (int i = 0; i < _bones.Length; i++)
             {
-                Log.LogError($"LateUpdate error: {ex}");
-                enabled = false;
+                _bones[i].PrevPos = _bones[i].CurrPos;
+                _bones[i].PrevRot = _bones[i].CurrRot;
+            }
+            // After FixedUpdate returns, Unity's AnimatePhysics evaluates the Animator
+            // and writes new bone transforms. We capture those in LateUpdate.
+        }
+
+        private void LateUpdate()
+        {
+            if (!_initialized || _animator == null) { enabled = false; return; }
+
+            // Capture bone state written by Animator (post-AnimatePhysics)
+            for (int i = 0; i < _bones.Length; i++)
+            {
+                if (_bones[i].Bone == null) continue;
+                _bones[i].CurrPos = _bones[i].Bone.localPosition;
+                _bones[i].CurrRot = _bones[i].Bone.localRotation;
+            }
+
+            // Compute interpolation alpha
+            float alpha = Mathf.Clamp01((Time.time - Time.fixedTime) / Time.fixedDeltaTime);
+
+            // Interpolate between prev and curr
+            for (int i = 0; i < _bones.Length; i++)
+            {
+                if (_bones[i].Bone == null) continue;
+
+                // Teleport detection: snap if bone jumped too far
+                if (Vector3.Distance(_bones[i].PrevPos, _bones[i].CurrPos) > TELEPORT_THRESHOLD)
+                {
+                    _bones[i].PrevPos = _bones[i].CurrPos;
+                    _bones[i].PrevRot = _bones[i].CurrRot;
+                    continue;
+                }
+
+                _bones[i].Bone.localPosition = Vector3.Lerp(_bones[i].PrevPos, _bones[i].CurrPos, alpha);
+                _bones[i].Bone.localRotation = Quaternion.Slerp(_bones[i].PrevRot, _bones[i].CurrRot, alpha);
+            }
+
+            _wasInterpolated = true;
+        }
+
+        private void OnEnable()
+        {
+            if (_initialized && _bones != null)
+            {
+                for (int i = 0; i < _bones.Length; i++)
+                {
+                    if (_bones[i].Bone == null) continue;
+                    _bones[i].PrevPos = _bones[i].CurrPos = _bones[i].Bone.localPosition;
+                    _bones[i].PrevRot = _bones[i].CurrRot = _bones[i].Bone.localRotation;
+                }
+                _wasInterpolated = false;
             }
         }
 
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
         {
-            try
-            {
-                Destroy(this);
-            }
-            catch (Exception ex)
-            {
-                Log.LogError($"OnSceneLoaded cleanup error: {ex}");
-            }
-        }
-
-        private void OnDisable()
-        {
-            Log.LogInfo("MountSmoother disabled.");
+            Destroy(this);
         }
 
         private void OnDestroy()
         {
             try
             {
-                // CRITICAL: Restore original fixedDeltaTime so physics isn't permanently altered
-                if (_fixedTimeModified)
+                if (_smrs != null && _originalForceRecalc != null)
                 {
-                    Time.fixedDeltaTime = _originalFixedDeltaTime;
-                    _fixedTimeModified = false;
-                    Log.LogInfo($"fixedDeltaTime restored to {_originalFixedDeltaTime:F4}");
+                    for (int i = 0; i < _smrs.Length; i++)
+                    {
+                        if (_smrs[i] != null)
+                            _smrs[i].forceMatrixRecalculationPerRender = _originalForceRecalc[i];
+                    }
                 }
-
                 SceneManager.sceneLoaded -= OnSceneLoaded;
                 Log.LogInfo("MountSmoother destroyed — cleanup complete.");
             }
             catch (Exception ex)
             {
-                Log.LogError($"OnDestroy cleanup error: {ex}");
+                Log.LogError($"OnDestroy error: {ex}");
             }
         }
     }
