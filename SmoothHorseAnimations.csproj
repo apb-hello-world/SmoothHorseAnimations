@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <Compile Include="Plugin.cs" />
+    <Compile Include="MountDiagnostics.cs" />
   </ItemGroup>
 
   <ItemGroup>
