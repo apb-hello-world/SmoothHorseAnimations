@@ -31,11 +31,14 @@ namespace SmoothHorseAnimations
 
                 var diag = animator.gameObject.AddComponent<MountDiagnostics>();
                 diag.Initialize(animator);
+
+                var smoother = animator.gameObject.AddComponent<MountSmoother>();
+                smoother.Initialize(animator);
             }
             catch (System.Exception ex)
             {
-                BepInEx.Logging.Logger.CreateLogSource("SmoothHorse:Diag")
-                    .LogError($"[ERROR] VMount.OnInitialize postfix failed: {ex}");
+                BepInEx.Logging.Logger.CreateLogSource("SmoothHorse")
+                    .LogError($"VMount.OnInitialize postfix failed: {ex}");
             }
         }
     }
