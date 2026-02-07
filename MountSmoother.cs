@@ -7,10 +7,16 @@ using UnityEngine.SceneManagement;
 namespace SmoothHorseAnimations
 {
     /// <summary>
-    /// Smooths mount bone transforms in LateUpdate to bridge the gap between
-    /// low-frequency animation clips (~10-15 Hz) and high-frequency display (~60 Hz).
-    /// Uses exponential interpolation (Lerp/Slerp) per bone each frame.
-    /// Skips head bone to avoid conflict with Better Mounts' HorseLookAt.
+    /// Two-pronged approach to smooth mount animation jitter at high refresh rates:
+    ///   1. Reduces Time.fixedDeltaTime to 1/120s so AnimatePhysics Animator evaluates at 120Hz
+    ///   2. LateUpdate bone interpolation as backup for frames between FixedUpdate ticks
+    ///
+    /// Critical design decisions:
+    ///   - Does NOT change Animator.updateMode (game depends on AnimatePhysics / Fixed mode)
+    ///   - Finds bones from mount ROOT (VMount's GameObject), not Animator's child
+    ///     (SMR is a sibling of Armature under mount root, not a child of Armature)
+    ///   - Skips head bone to avoid conflict with Better Mounts' HorseLookAt
+    ///   - Restores original fixedDeltaTime on destroy/scene change
     /// </summary>
     [DefaultExecutionOrder(100)]
     public class MountSmoother : MonoBehaviour
@@ -19,28 +25,27 @@ namespace SmoothHorseAnimations
             BepInEx.Logging.Logger.CreateLogSource("SmoothHorse");
 
         /// <summary>
-        /// Smoothing factor calibrated for bridging ~10-15 Hz animation to 60 Hz display.
-        /// Higher = snappier (less smoothing), lower = smoother (more lag).
-        /// At 60 FPS: t = Clamp01(25 * 0.0167) ≈ 0.42 per frame.
+        /// Target FixedUpdate rate. At 120Hz, AnimatePhysics bones update every frame at 120fps.
+        /// Bone interpolation then covers even higher refresh rates (144Hz, 240Hz).
         /// </summary>
+        private const float TargetFixedRate = 1f / 120f;
+
         private const float SmoothFactor = 25f;
 
         private struct BoneState
         {
             public Transform Bone;
-            public Vector3 SmoothedPosition;
-            public Quaternion SmoothedRotation;
+            public Vector3 PreviousPosition;
+            public Quaternion PreviousRotation;
         }
 
         private Animator _animator;
         private BoneState[] _bones;
         private bool _initialized;
+        private float _originalFixedDeltaTime;
+        private bool _fixedTimeModified;
 
-        /// <summary>
-        /// Called from Harmony postfix after mount Animator is available.
-        /// Discovers bones, initializes smoothing state, and optionally fixes updateMode.
-        /// </summary>
-        public void Initialize(Animator animator)
+        public void Initialize(Animator animator, GameObject mountRoot)
         {
             try
             {
@@ -53,21 +58,35 @@ namespace SmoothHorseAnimations
                     return;
                 }
 
-                // If Animator uses AnimatePhysics, switch to Normal as first-pass fix.
-                // AnimatePhysics syncs to FixedUpdate which worsens visual jitter at high FPS.
-                if (_animator.updateMode == AnimatorUpdateMode.Fixed)
+                // DO NOT change updateMode — game depends on AnimatePhysics (Fixed).
+                // Switching to Normal broke animation completely (normalizedTime stuck at 0).
+                Log.LogInfo($"Animator.updateMode = {_animator.updateMode} (NOT changing)");
+
+                // Strategy 1: Reduce fixedDeltaTime so FixedUpdate (and AnimatePhysics) runs at 120Hz
+                _originalFixedDeltaTime = Time.fixedDeltaTime;
+                if (Time.fixedDeltaTime > TargetFixedRate)
                 {
-                    Log.LogInfo($"Animator.updateMode was Fixed (AnimatePhysics) — switching to Normal.");
-                    _animator.updateMode = AnimatorUpdateMode.Normal;
+                    Time.fixedDeltaTime = TargetFixedRate;
+                    _fixedTimeModified = true;
+                    Log.LogInfo($"fixedDeltaTime: {_originalFixedDeltaTime:F4} -> {TargetFixedRate:F4} (120Hz)");
+                }
+                else
+                {
+                    Log.LogInfo($"fixedDeltaTime already <= target: {Time.fixedDeltaTime:F4}");
                 }
 
-                var smrs = _animator.GetComponentsInChildren<SkinnedMeshRenderer>();
+                // Find bones from MOUNT ROOT, not animator's child.
+                // Hierarchy: MountRoot / { Armature(Animator), HorseBody_Mesh(SMR), HorseArmor_Mesh(SMR) }
+                // animator.GetComponentsInChildren<SMR>() finds NOTHING because SMR is a sibling.
+                var smrs = mountRoot.GetComponentsInChildren<SkinnedMeshRenderer>();
                 if (smrs == null || smrs.Length == 0)
                 {
-                    Log.LogWarning("No SkinnedMeshRenderer found — smoother disabled.");
+                    Log.LogWarning($"No SkinnedMeshRenderer found under mount root '{mountRoot.name}' — smoother disabled.");
                     enabled = false;
                     return;
                 }
+
+                Log.LogInfo($"Found {smrs.Length} SkinnedMeshRenderer(s) under mount root '{mountRoot.name}'");
 
                 var allBones = new HashSet<Transform>();
                 foreach (var smr in smrs)
@@ -110,15 +129,17 @@ namespace SmoothHorseAnimations
                     _bones[i] = new BoneState
                     {
                         Bone = bone,
-                        SmoothedPosition = bone.localPosition,
-                        SmoothedRotation = bone.localRotation
+                        PreviousPosition = bone.localPosition,
+                        PreviousRotation = bone.localRotation
                     };
                 }
+
+                _animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
 
                 SceneManager.sceneLoaded += OnSceneLoaded;
 
                 _initialized = true;
-                Log.LogInfo($"MountSmoother initialized: {_bones.Length} bones, SmoothFactor={SmoothFactor}");
+                Log.LogInfo($"MountSmoother initialized: {_bones.Length} bones, fixedDeltaTime={Time.fixedDeltaTime:F4}, SmoothFactor={SmoothFactor}");
             }
             catch (Exception ex)
             {
@@ -127,6 +148,11 @@ namespace SmoothHorseAnimations
             }
         }
 
+        /// <summary>
+        /// Strategy 2: Bone-level interpolation between FixedUpdate ticks.
+        /// With fixedDeltaTime at 1/120, most frames at 120fps will have fresh bone data.
+        /// This covers higher refresh rates (144Hz, 240Hz) or frames where FixedUpdate is skipped.
+        /// </summary>
         private void LateUpdate()
         {
             try
@@ -144,14 +170,17 @@ namespace SmoothHorseAnimations
                     ref var state = ref _bones[i];
                     if (state.Bone == null) continue;
 
-                    Vector3 targetPos = state.Bone.localPosition;
-                    Quaternion targetRot = state.Bone.localRotation;
+                    Vector3 currentPos = state.Bone.localPosition;
+                    Quaternion currentRot = state.Bone.localRotation;
 
-                    state.SmoothedPosition = Vector3.Lerp(state.SmoothedPosition, targetPos, t);
-                    state.SmoothedRotation = Quaternion.Slerp(state.SmoothedRotation, targetRot, t);
+                    Vector3 smoothedPos = Vector3.Lerp(state.PreviousPosition, currentPos, t);
+                    Quaternion smoothedRot = Quaternion.Slerp(state.PreviousRotation, currentRot, t);
 
-                    state.Bone.localPosition = state.SmoothedPosition;
-                    state.Bone.localRotation = state.SmoothedRotation;
+                    state.Bone.localPosition = smoothedPos;
+                    state.Bone.localRotation = smoothedRot;
+
+                    state.PreviousPosition = smoothedPos;
+                    state.PreviousRotation = smoothedRot;
                 }
             }
             catch (Exception ex)
@@ -182,6 +211,14 @@ namespace SmoothHorseAnimations
         {
             try
             {
+                // CRITICAL: Restore original fixedDeltaTime so physics isn't permanently altered
+                if (_fixedTimeModified)
+                {
+                    Time.fixedDeltaTime = _originalFixedDeltaTime;
+                    _fixedTimeModified = false;
+                    Log.LogInfo($"fixedDeltaTime restored to {_originalFixedDeltaTime:F4}");
+                }
+
                 SceneManager.sceneLoaded -= OnSceneLoaded;
                 Log.LogInfo("MountSmoother destroyed — cleanup complete.");
             }

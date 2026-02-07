@@ -6,10 +6,6 @@ using UnityEngine;
 
 namespace SmoothHorseAnimations
 {
-    /// <summary>
-    /// Instruments mount animations to diagnose jitter. Logs clip metadata, Animator
-    /// settings, and bone transform deltas for ~300 frames, then self-disables.
-    /// </summary>
     public class MountDiagnostics : MonoBehaviour
     {
         private static readonly ManualLogSource Log =
@@ -19,6 +15,7 @@ namespace SmoothHorseAnimations
         private const int LogEveryNthFrame = 10;
 
         private Animator _animator;
+        private GameObject _mountRoot;
         private int _frameCount;
         private bool _initialized;
 
@@ -41,15 +38,12 @@ namespace SmoothHorseAnimations
 
         private BoneSnapshot[] _trackedBones;
 
-        /// <summary>
-        /// Called from Harmony postfix. Animator obtained via Traverse chain:
-        /// VMount._animator (VMountAnimator) -> VMountAnimator._animator (Animator).
-        /// </summary>
-        public void Initialize(Animator animator)
+        public void Initialize(Animator animator, GameObject mountRoot)
         {
             try
             {
                 _animator = animator;
+                _mountRoot = mountRoot;
 
                 if (_animator == null)
                 {
@@ -59,11 +53,13 @@ namespace SmoothHorseAnimations
                 }
 
                 Log.LogInfo("=== Mount Diagnostics Initializing ===");
-                Log.LogInfo($"GameObject: {_animator.gameObject.name}");
+                Log.LogInfo($"Mount root: {_mountRoot.name}");
+                Log.LogInfo($"Animator GameObject: {_animator.gameObject.name}");
 
                 Log.LogInfo($"Animator.updateMode = {_animator.updateMode}");
                 Log.LogInfo($"Animator.speed = {_animator.speed}");
                 Log.LogInfo($"Animator.cullingMode = {_animator.cullingMode}");
+                Log.LogInfo($"Time.fixedDeltaTime = {Time.fixedDeltaTime:F4} ({1f / Time.fixedDeltaTime:F0}Hz)");
 
                 var rac = _animator.runtimeAnimatorController;
                 if (rac != null)
@@ -110,10 +106,11 @@ namespace SmoothHorseAnimations
 
         private void SetupBoneTracking()
         {
-            var smrs = _animator.GetComponentsInChildren<SkinnedMeshRenderer>();
+            // Search from mount root — SMR is a sibling of Armature, not a child of Animator
+            var smrs = _mountRoot.GetComponentsInChildren<SkinnedMeshRenderer>();
             if (smrs == null || smrs.Length == 0)
             {
-                Log.LogWarning("No SkinnedMeshRenderer found in children. Bone tracking disabled.");
+                Log.LogWarning($"No SkinnedMeshRenderer found under mount root '{_mountRoot.name}'. Bone tracking disabled.");
                 _trackedBones = Array.Empty<BoneSnapshot>();
                 return;
             }
@@ -257,7 +254,7 @@ namespace SmoothHorseAnimations
                 if (snap.Bone == null) continue;
 
                 Log.LogInfo(
-                    $"Frame {_frameCount} | dt={Time.deltaTime:F4} | " +
+                    $"Frame {_frameCount} | dt={Time.deltaTime:F4} | fixedDt={Time.fixedDeltaTime:F4} | " +
                     $"{snap.Name}: dPos={snap.LastPosDelta:F6} dRot={snap.LastRotDelta:F3}\u00b0");
             }
         }
@@ -270,7 +267,7 @@ namespace SmoothHorseAnimations
             {
                 var stateInfo = _animator.GetCurrentAnimatorStateInfo(0);
                 Log.LogInfo(
-                    $"Frame {_frameCount} | dt={Time.deltaTime:F4} | " +
+                    $"Frame {_frameCount} | dt={Time.deltaTime:F4} | fixedDt={Time.fixedDeltaTime:F4} | " +
                     $"AnimState: hash={stateInfo.fullPathHash} " +
                     $"normalizedTime={stateInfo.normalizedTime:F3} " +
                     $"speed={stateInfo.speed:F3} " +
@@ -286,6 +283,7 @@ namespace SmoothHorseAnimations
         {
             Log.LogInfo("=== DIAGNOSTICS SUMMARY ===");
             Log.LogInfo($"Total frames tracked: {_frameCount}");
+            Log.LogInfo($"Time.fixedDeltaTime = {Time.fixedDeltaTime:F4} ({1f / Time.fixedDeltaTime:F0}Hz)");
 
             LogAnimatorState();
 
@@ -304,7 +302,6 @@ namespace SmoothHorseAnimations
                 float avgPos = snap.TotalPosDelta / snap.SampleCount;
                 float avgRot = snap.TotalRotDelta / snap.SampleCount;
 
-                // stddev = sqrt(E[X^2] - E[X]^2)
                 double posVariance = (snap.SumPosSquared / snap.SampleCount) - ((double)avgPos * avgPos);
                 double rotVariance = (snap.SumRotSquared / snap.SampleCount) - ((double)avgRot * avgRot);
                 float posStdDev = (float)Math.Sqrt(Math.Max(0.0, posVariance));

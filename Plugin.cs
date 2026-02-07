@@ -23,17 +23,18 @@ namespace SmoothHorseAnimations
         {
             try
             {
-                var vmountAnimator = Traverse.Create(__instance).Field("_animator").GetValue();
-                if (vmountAnimator == null) return;
+                // __instance IS the VMount MonoBehaviour on the mount root
+                var mountRoot = (__instance as MonoBehaviour)?.gameObject;
+                if (mountRoot == null) return;
 
-                var animator = Traverse.Create(vmountAnimator).Field("_animator").GetValue<Animator>();
+                var animator = mountRoot.GetComponentInChildren<Animator>();
                 if (animator == null) return;
 
-                var diag = animator.gameObject.AddComponent<MountDiagnostics>();
-                diag.Initialize(animator);
+                var diag = mountRoot.AddComponent<MountDiagnostics>();
+                diag.Initialize(animator, mountRoot);
 
-                var smoother = animator.gameObject.AddComponent<MountSmoother>();
-                smoother.Initialize(animator);
+                var smoother = mountRoot.AddComponent<MountSmoother>();
+                smoother.Initialize(animator, mountRoot);
             }
             catch (System.Exception ex)
             {
