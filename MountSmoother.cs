@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Awaken.Kandra;
 using BepInEx.Logging;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -22,8 +23,6 @@ namespace SmoothHorseAnimations
         }
 
         private BoneState[] _bones;
-        private SkinnedMeshRenderer[] _smrs;
-        private bool[] _originalForceRecalc;
         private Animator _animator;
         private bool _initialized;
         private bool _wasInterpolated;
@@ -40,31 +39,23 @@ namespace SmoothHorseAnimations
                     return;
                 }
 
-                // CRITICAL: use includeInactive: true — game pattern from TimeDependent.cs
-                _smrs = mountRoot.GetComponentsInChildren<SkinnedMeshRenderer>(true);
-                if (_smrs == null || _smrs.Length == 0)
+                // CRITICAL: Game uses KandraRig (custom renderer), NOT SkinnedMeshRenderer
+                var rigs = mountRoot.GetComponentsInChildren<KandraRig>(true);
+                if (rigs == null || rigs.Length == 0)
                 {
-                    Log.LogWarning($"No SkinnedMeshRenderer found under '{mountRoot.name}' — smoother disabled.");
+                    Log.LogWarning($"No KandraRig found under '{mountRoot.name}' — smoother disabled.");
                     enabled = false;
                     return;
                 }
-                Log.LogInfo($"Found {_smrs.Length} SkinnedMeshRenderer(s) under '{mountRoot.name}'");
-
-                // Save + set forceMatrixRecalculationPerRender on ALL SMRs
-                _originalForceRecalc = new bool[_smrs.Length];
-                for (int i = 0; i < _smrs.Length; i++)
-                {
-                    _originalForceRecalc[i] = _smrs[i].forceMatrixRecalculationPerRender;
-                    _smrs[i].forceMatrixRecalculationPerRender = true;
-                }
+                Log.LogInfo($"Found {rigs.Length} KandraRig(s) under '{mountRoot.name}'");
 
                 // Collect unique bones, skip "head" (case-insensitive)
                 var allBones = new HashSet<Transform>();
                 int skippedHead = 0;
-                foreach (var smr in _smrs)
+                foreach (var rig in rigs)
                 {
-                    if (smr.bones == null) continue;
-                    foreach (var bone in smr.bones)
+                    if (rig.bones == null) continue;
+                    foreach (var bone in rig.bones)
                     {
                         if (bone == null) continue;
                         if (bone.name.IndexOf("head", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -104,7 +95,7 @@ namespace SmoothHorseAnimations
                 _animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
                 SceneManager.sceneLoaded += OnSceneLoaded;
                 _initialized = true;
-                Log.LogInfo($"MountSmoother initialized: {_bones.Length} bones, {_smrs.Length} SMRs");
+                Log.LogInfo($"MountSmoother initialized: {_bones.Length} bones, {rigs.Length} KandraRig(s)");
             }
             catch (Exception ex)
             {
@@ -197,14 +188,6 @@ namespace SmoothHorseAnimations
         {
             try
             {
-                if (_smrs != null && _originalForceRecalc != null)
-                {
-                    for (int i = 0; i < _smrs.Length; i++)
-                    {
-                        if (_smrs[i] != null)
-                            _smrs[i].forceMatrixRecalculationPerRender = _originalForceRecalc[i];
-                    }
-                }
                 SceneManager.sceneLoaded -= OnSceneLoaded;
                 Log.LogInfo("MountSmoother destroyed — cleanup complete.");
             }

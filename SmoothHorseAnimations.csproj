@@ -44,6 +44,10 @@
       <HintPath>lib/UnityEngine.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="Awaken.Kandra">
+      <HintPath>lib/Awaken.Kandra.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
   </ItemGroup>
 
 </Project>
