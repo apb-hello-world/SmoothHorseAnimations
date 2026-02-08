@@ -34,7 +34,9 @@ namespace SmoothHorseAnimations
         private BoneState[] _bones;
         private Animator _animator;
         private bool _initialized;
-        private int _lastFixedFrame = -1; // tracks when FixedUpdate last ran
+        private int _lastFixedFrame = -1;
+        private int _rebindCheckCounter;
+        private GameObject _mountRoot;
 
         private MountComponents _mountComponents;
         private Transform _mountTransform;
@@ -44,6 +46,7 @@ namespace SmoothHorseAnimations
             try
             {
                 _animator = animator;
+                _mountRoot = mountRoot;
                 if (_animator == null)
                 {
                     Log.LogWarning("Animator is null — smoother disabled.");
@@ -152,6 +155,20 @@ namespace SmoothHorseAnimations
         {
             if (!_initialized || _bones == null) return;
 
+            // Periodically check if our bone references are still valid.
+            // The game can rebuild the horse visual hierarchy (e.g. after
+            // entering/exiting buildings), orphaning our stored Transforms.
+            if (++_rebindCheckCounter >= 60)
+            {
+                _rebindCheckCounter = 0;
+                if (!ValidateBoneReferences())
+                {
+                    Log.LogInfo("Stale bones detected — rebinding...");
+                    Rebind();
+                    if (!_initialized) return;
+                }
+            }
+
             // Check if FixedUpdate ran this frame (Animator wrote new bone state)
             if (_lastFixedFrame == Time.frameCount)
             {
@@ -223,10 +240,44 @@ namespace SmoothHorseAnimations
             }
         }
 
+        private bool ValidateBoneReferences()
+        {
+            if (_mountRoot == null) return false;
+
+            var currentAnimator = _mountRoot.GetComponentInChildren<Animator>();
+            if (currentAnimator == null || !ReferenceEquals(currentAnimator, _animator))
+                return false;
+
+            if (!_animator.enabled) return false;
+
+            if (_bones.Length > 0 && _bones[0].Bone != null
+                && !_bones[0].Bone.gameObject.activeInHierarchy)
+                return false;
+
+            return true;
+        }
+
+        private void Rebind()
+        {
+            _initialized = false;
+            ActiveSmoothers.Remove(this);
+
+            var newAnimator = _mountRoot.GetComponentInChildren<Animator>();
+            if (newAnimator == null)
+            {
+                Log.LogWarning("Rebind failed — no Animator found.");
+                enabled = false;
+                return;
+            }
+
+            Initialize(newAnimator, _mountRoot);
+        }
+
         private void OnEnable()
         {
             if (_initialized && _bones != null)
             {
+                _lastFixedFrame = -1;
                 for (int i = 0; i < _bones.Length; i++)
                 {
                     if (_bones[i].Bone == null) continue;
