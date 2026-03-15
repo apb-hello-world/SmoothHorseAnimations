@@ -1,0 +1,49 @@
+name: Bug Report
+description: Something not working right? Let us know.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Fill in what you can — any detail helps.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the problem you ran into.
+      placeholder: "e.g. The horse animation is still jittery after installing the mod..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What were you doing when this happened? If you're not sure, just describe the situation.
+      placeholder: |
+        1. Mounted the horse
+        2. Rode into a new area
+        3. ...
+
+  - type: input
+    id: mod-version
+    attributes:
+      label: Mod version
+      description: Check the zip filename or your BepInEx log.
+      placeholder: "e.g. 1.1.0"
+
+  - type: input
+    id: other-mods
+    attributes:
+      label: Other mods installed
+      description: List any other mods you're using (especially BetterMounts).
+      placeholder: "e.g. BetterMounts, TaintedGrailMinimap"
+
+  - type: textarea
+    id: log
+    attributes:
+      label: Log output (optional)
+      description: |
+        If you can, paste the relevant section from `BepInEx/LogOutput.log`. Look for lines containing `[SmoothHorse]`.
+      render: text
