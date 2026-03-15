@@ -4,14 +4,13 @@ using Awaken.Kandra;
 using Awaken.TG.Main.Fights.Mounts;
 using BepInEx.Logging;
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
 namespace SmoothHorseAnimations
 {
     /// <summary>
-    /// Tracks mount bone state for interpolation. The actual interpolation is applied
-    /// in a Harmony prefix on RigManager.CollectBoneMatrices(), which runs right before
-    /// the KandraRenderer reads bone transforms for GPU skinning.
+    /// Interpolates mount bone transforms between physics ticks for smooth animation.
+    /// Starts disabled; activated/deactivated by ToggleMountState Harmony postfix.
+    /// OnEnable re-captures bones to handle visual hierarchy rebuilds (building transitions).
     /// </summary>
     [DefaultExecutionOrder(1000)]
     public class MountSmoother : MonoBehaviour
@@ -35,99 +34,98 @@ namespace SmoothHorseAnimations
         private Animator _animator;
         private bool _initialized;
         private int _lastFixedFrame = -1;
-        private int _rebindCheckCounter;
         private GameObject _mountRoot;
 
         private MountComponents _mountComponents;
         private Transform _mountTransform;
 
-        public void Initialize(Animator animator, GameObject mountRoot)
+        public void Setup(GameObject mountRoot)
         {
-            try
+            _mountRoot = mountRoot;
+            _mountComponents = mountRoot.GetComponent<MountComponents>();
+            _mountTransform = mountRoot.transform;
+            enabled = false;
+
+            Log.LogInfo($"MountSmoother attached to '{mountRoot.name}' (waiting for mount).");
+        }
+
+        /// <summary>
+        /// Grabs fresh bone references from KandraRig. Called on every OnEnable
+        /// so we always have current references after visual hierarchy rebuilds.
+        /// </summary>
+        private bool InitializeBones()
+        {
+            _initialized = false;
+            _lastFixedFrame = -1;
+
+            if (_mountRoot == null)
             {
-                _animator = animator;
-                _mountRoot = mountRoot;
-                if (_animator == null)
-                {
-                    Log.LogWarning("Animator is null — smoother disabled.");
-                    enabled = false;
-                    return;
-                }
+                Log.LogWarning("Mount root is null — cannot initialize.");
+                return false;
+            }
 
-                // CRITICAL: Game uses KandraRig (custom renderer), NOT SkinnedMeshRenderer
-                var rigs = mountRoot.GetComponentsInChildren<KandraRig>(true);
-                if (rigs == null || rigs.Length == 0)
-                {
-                    Log.LogWarning($"No KandraRig found under '{mountRoot.name}' — smoother disabled.");
-                    enabled = false;
-                    return;
-                }
-                Log.LogInfo($"Found {rigs.Length} KandraRig(s) under '{mountRoot.name}'");
+            _animator = _mountRoot.GetComponentInChildren<Animator>();
+            if (_animator == null)
+            {
+                Log.LogWarning($"No Animator found under '{_mountRoot.name}'.");
+                return false;
+            }
 
-                // Collect unique bones, skip "head" (case-insensitive) — Better Mounts HorseLookAt conflict
-                var allBones = new HashSet<Transform>();
-                int skippedHead = 0;
-                foreach (var rig in rigs)
+            // CRITICAL: Game uses KandraRig (custom renderer), NOT SkinnedMeshRenderer
+            var rigs = _mountRoot.GetComponentsInChildren<KandraRig>(true);
+            if (rigs == null || rigs.Length == 0)
+            {
+                Log.LogWarning($"No KandraRig found under '{_mountRoot.name}'.");
+                return false;
+            }
+
+            // Collect unique bones, skip "head" (case-insensitive) — Better Mounts HorseLookAt conflict
+            var allBones = new HashSet<Transform>();
+            int skippedHead = 0;
+            foreach (var rig in rigs)
+            {
+                if (rig.bones == null) continue;
+                foreach (var bone in rig.bones)
                 {
-                    if (rig.bones == null) continue;
-                    foreach (var bone in rig.bones)
+                    if (bone == null) continue;
+                    if (bone.name.IndexOf("head", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
-                        if (bone == null) continue;
-                        if (bone.name.IndexOf("head", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            skippedHead++;
-                            continue;
-                        }
-                        allBones.Add(bone);
+                        skippedHead++;
+                        continue;
                     }
+                    allBones.Add(bone);
                 }
-
-                if (skippedHead > 0)
-                    Log.LogInfo($"Skipped {skippedHead} head bone(s) (HorseLookAt conflict avoidance).");
-
-                if (allBones.Count == 0)
-                {
-                    Log.LogWarning("No bones to track — smoother disabled.");
-                    enabled = false;
-                    return;
-                }
-
-                // Initialize both prev and curr to current state (no first-frame artifact)
-                _bones = new BoneState[allBones.Count];
-                int idx = 0;
-                foreach (var bone in allBones)
-                {
-                    _bones[idx++] = new BoneState
-                    {
-                        Bone = bone,
-                        PrevPos = bone.localPosition,
-                        CurrPos = bone.localPosition,
-                        PrevRot = bone.localRotation,
-                        CurrRot = bone.localRotation
-                    };
-                }
-
-                _animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
-
-                // Cache mount components for saddle repositioning after bone interpolation
-                _mountComponents = mountRoot.GetComponent<MountComponents>();
-                _mountTransform = mountRoot.transform;
-                if (_mountComponents != null && _mountComponents.MountingParent != null)
-                    Log.LogInfo($"MountingParent found — rider will be repositioned after interpolation.");
-
-                SceneManager.sceneLoaded += OnSceneLoaded;
-                _initialized = true;
-
-                // Register in static list for the Harmony patch to find
-                ActiveSmoothers.Add(this);
-
-                Log.LogInfo($"MountSmoother initialized: {_bones.Length} bones, {rigs.Length} KandraRig(s)");
             }
-            catch (Exception ex)
+
+            if (allBones.Count == 0)
             {
-                Log.LogError($"Initialize failed: {ex}");
-                enabled = false;
+                Log.LogWarning("No bones to track.");
+                return false;
             }
+
+            // Initialize both prev and curr to current state (no first-frame artifact)
+            _bones = new BoneState[allBones.Count];
+            int idx = 0;
+            foreach (var bone in allBones)
+            {
+                _bones[idx++] = new BoneState
+                {
+                    Bone = bone,
+                    PrevPos = bone.localPosition,
+                    CurrPos = bone.localPosition,
+                    PrevRot = bone.localRotation,
+                    CurrRot = bone.localRotation
+                };
+            }
+
+            _animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+
+            if (_mountComponents != null && _mountComponents.MountingParent != null)
+                Log.LogInfo($"Rider will be repositioned after interpolation.");
+
+            _initialized = true;
+            Log.LogInfo($"MountSmoother active: {_bones.Length} bones on '{_mountRoot.name}'");
+            return true;
         }
 
         /// <summary>
@@ -137,14 +135,14 @@ namespace SmoothHorseAnimations
         /// </summary>
         private void FixedUpdate()
         {
-            if (!_initialized || _animator == null) { enabled = false; return; }
+            if (!_initialized || _animator == null) return;
             _lastFixedFrame = Time.frameCount;
         }
 
         /// <summary>
         /// Called by the Harmony prefix on RigManager.CollectBoneMatrices().
         /// This runs in PreLateUpdate, RIGHT BEFORE the renderer reads bone transforms.
-        /// 
+        ///
         /// Flow:
         /// 1. If FixedUpdate ran this frame, the Animator has written new bone positions.
         ///    Shift prev=curr, capture new curr from transforms.
@@ -154,20 +152,6 @@ namespace SmoothHorseAnimations
         public void ApplyInterpolation()
         {
             if (!_initialized || _bones == null) return;
-
-            // Periodically check if our bone references are still valid.
-            // The game can rebuild the horse visual hierarchy (e.g. after
-            // entering/exiting buildings), orphaning our stored Transforms.
-            if (++_rebindCheckCounter >= 60)
-            {
-                _rebindCheckCounter = 0;
-                if (!ValidateBoneReferences())
-                {
-                    Log.LogInfo("Stale bones detected — rebinding...");
-                    Rebind();
-                    if (!_initialized) return;
-                }
-            }
 
             // Check if FixedUpdate ran this frame (Animator wrote new bone state)
             if (_lastFixedFrame == Time.frameCount)
@@ -240,64 +224,41 @@ namespace SmoothHorseAnimations
             }
         }
 
-        private bool ValidateBoneReferences()
+        /// <summary>
+        /// Called by ToggleMountState postfix on mount.
+        /// </summary>
+        public void OnMounted()
         {
-            if (_mountRoot == null) return false;
-
-            var currentAnimator = _mountRoot.GetComponentInChildren<Animator>();
-            if (currentAnimator == null || !ReferenceEquals(currentAnimator, _animator))
-                return false;
-
-            if (!_animator.enabled) return false;
-
-            if (_bones.Length > 0 && _bones[0].Bone != null
-                && !_bones[0].Bone.gameObject.activeInHierarchy)
-                return false;
-
-            return true;
+            Log.LogInfo($"Horse mounted — activating smoother on '{_mountRoot?.name}'.");
+            enabled = true;
         }
 
-        private void Rebind()
+        /// <summary>
+        /// Called by ToggleMountState postfix on dismount.
+        /// </summary>
+        public void OnDismounted()
         {
-            _initialized = false;
-            ActiveSmoothers.Remove(this);
-
-            var newAnimator = _mountRoot.GetComponentInChildren<Animator>();
-            if (newAnimator == null)
-            {
-                Log.LogWarning("Rebind failed — no Animator found.");
-                enabled = false;
-                return;
-            }
-
-            Initialize(newAnimator, _mountRoot);
+            Log.LogInfo($"Horse dismounted — deactivating smoother on '{_mountRoot?.name}'.");
+            enabled = false;
         }
 
         private void OnEnable()
         {
-            if (_initialized && _bones != null)
+            if (!InitializeBones())
             {
-                _lastFixedFrame = -1;
-                for (int i = 0; i < _bones.Length; i++)
-                {
-                    if (_bones[i].Bone == null) continue;
-                    _bones[i].PrevPos = _bones[i].CurrPos = _bones[i].Bone.localPosition;
-                    _bones[i].PrevRot = _bones[i].CurrRot = _bones[i].Bone.localRotation;
-                }
-
-                if (!ActiveSmoothers.Contains(this))
-                    ActiveSmoothers.Add(this);
+                Log.LogWarning("Failed to initialize bones on enable — disabling smoother.");
+                enabled = false;
+                return;
             }
+
+            if (!ActiveSmoothers.Contains(this))
+                ActiveSmoothers.Add(this);
         }
 
         private void OnDisable()
         {
             ActiveSmoothers.Remove(this);
-        }
-
-        private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
-        {
-            Destroy(this);
+            _initialized = false;
         }
 
         private void OnDestroy()
@@ -305,7 +266,6 @@ namespace SmoothHorseAnimations
             try
             {
                 ActiveSmoothers.Remove(this);
-                SceneManager.sceneLoaded -= OnSceneLoaded;
                 Log.LogInfo("MountSmoother destroyed — cleanup complete.");
             }
             catch (Exception ex)

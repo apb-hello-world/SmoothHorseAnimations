@@ -26,11 +26,8 @@ namespace SmoothHorseAnimations
                 var mountRoot = (__instance as MonoBehaviour)?.gameObject;
                 if (mountRoot == null) return;
 
-                var animator = mountRoot.GetComponentInChildren<Animator>();
-                if (animator == null) return;
-
                 var smoother = mountRoot.AddComponent<MountSmoother>();
-                smoother.Initialize(animator, mountRoot);
+                smoother.Setup(mountRoot);
             }
             catch (System.Exception ex)
             {
@@ -40,11 +37,32 @@ namespace SmoothHorseAnimations
         }
     }
 
-    /// <summary>
-    /// Harmony prefix on RigManager.CollectBoneMatrices().
-    /// This runs in PreLateUpdate, right BEFORE the KandraRenderer reads bone transforms
-    /// via a Burst job. We apply our interpolation here so the GPU sees smoothed bones.
-    /// </summary>
+    [HarmonyPatch(typeof(Awaken.TG.Main.Fights.Mounts.VMount), "ToggleMountState")]
+    public static class VMount_ToggleMountState_Patch
+    {
+        static void Postfix(object __instance, bool mounted)
+        {
+            try
+            {
+                var mountRoot = (__instance as MonoBehaviour)?.gameObject;
+                if (mountRoot == null) return;
+
+                var smoother = mountRoot.GetComponent<MountSmoother>();
+                if (smoother == null) return;
+
+                if (mounted)
+                    smoother.OnMounted();
+                else
+                    smoother.OnDismounted();
+            }
+            catch (System.Exception ex)
+            {
+                BepInEx.Logging.Logger.CreateLogSource("SmoothHorse")
+                    .LogError($"VMount.ToggleMountState postfix failed: {ex}");
+            }
+        }
+    }
+
     [HarmonyPatch(typeof(Awaken.Kandra.Managers.RigManager), "CollectBoneMatrices")]
     public static class RigManager_CollectBoneMatrices_Patch
     {
