@@ -3,6 +3,20 @@ obj/
 lib/
 decompiled/
 better-mounts-decompiled/
+*.dll
+!dist/*.dll
+*.pdb
+*.zip
 *.user
 *.suo
 .vs/
+release/
+
+# AI tools
+.sisyphus*
+.opencode*
+.claude*
+.cursor*
+CLAUDE*
+.ai*
+*.md

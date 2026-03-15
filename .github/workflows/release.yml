@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract version
+        id: version
+        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+
+      - name: Package
+        run: |
+          mkdir -p staging
+          cp dist/SmoothHorseAnimations.dll staging/
+          cd staging && zip -r ../SmoothHorseAnimations_${{ steps.version.outputs.VERSION }}.zip .
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SmoothHorseAnimations_${{ steps.version.outputs.VERSION }}.zip
+          body: |
+            ## SmoothHorseAnimations ${{ steps.version.outputs.VERSION }}
+
+            ### Installation
+            Place `SmoothHorseAnimations.dll` in your `BepInEx/plugins` folder.
+          generate_release_notes: false

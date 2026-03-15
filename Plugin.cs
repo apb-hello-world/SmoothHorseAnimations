@@ -4,7 +4,7 @@ using UnityEngine;
 
 namespace SmoothHorseAnimations
 {
-    [BepInPlugin("com.smoothhorse.taintedgrail", "Smooth Horse Animations", "1.0.0")]
+    [BepInPlugin("com.smoothhorse.taintedgrail", "Smooth Horse Animations", "1.1.0")]
     [BepInDependency("BetterMounts", BepInDependency.DependencyFlags.SoftDependency)]
     public class Plugin : BaseUnityPlugin
     {
